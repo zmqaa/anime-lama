@@ -2,12 +2,15 @@ import tempfile
 import unittest
 from pathlib import Path
 from threading import Event
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageQt
 
-from desktop import GpuWorker, pixel_boxes
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QGuiApplication
+
+from desktop import Editor, GpuWorker, PreviewImages, pixel_boxes
 from subtitles import batch_subtitle_mask
 
 
@@ -124,6 +127,132 @@ class BatchFiles(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in folder.iterdir()), ["001-空白.png", "处理汇总.txt"])
         self.assertIn(f"002 {self.text}", (folder / notes).read_text(encoding="utf-8"))
         self.assertEqual(len(self.events), 1)
+
+
+class BatchSetupTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QGuiApplication.instance() or QGuiApplication([])
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.enterContext(patch("desktop.FOLDERS", self.root / "folders.ini"))
+        self.editor = Editor(PreviewImages())
+        self.addCleanup(self.editor.shutdown)
+        self.setup = self.editor.setup
+        self.editor.preset = []
+        self.urls = []
+        for name, lines in [("字幕.png", ["明天再见"]), ("空白.png", [])]:
+            path = self.root / name
+            captioned(360, lines, "black").save(path)
+            self.urls.append(QUrl.fromLocalFile(str(path)))
+
+    def test_crop_and_lossless_export(self):
+        rgba = np.random.default_rng(1).integers(0, 256, (56, 80, 4), dtype=np.uint8)
+        self.editor.set_source(Image.fromarray(rgba))
+        self.editor.crop(3, 4, 61, 38)
+        expected = rgba[4:38, 3:61]
+        np.testing.assert_array_equal(self.editor.latest_repair, expected)
+        path = self.root / "裁剪.png"
+        self.editor.save(QUrl.fromLocalFile(str(path)))
+        self.editor.future.result(timeout=10)
+        self.editor.poll()
+        with Image.open(path) as saved:
+            np.testing.assert_array_equal(saved, expected)
+        self.editor.undo()
+        np.testing.assert_array_equal(self.editor.source, rgba)
+        self.assertFalse(self.editor.state["cropped"])
+
+    def test_crop_uses_result_and_restores_editor(self):
+        self.editor.openFile(self.urls[0])
+        self.editor.addBox(0, 0.7, 1, 1)
+        result = Image.new("RGB", self.editor.source.size, "blue")
+        self.editor.finished((result, dict(device="cpu", image_inference_seconds=0)))
+        self.editor.crop(0, 0, 120, 100)
+        self.editor.crop(5, 5, 55, 55)
+        self.assertEqual(self.editor.source.size, (50, 50))
+        self.assertEqual(self.editor.source.getpixel((0, 0)), (0, 0, 255))
+        self.editor.restoreCrop()
+        self.assertIs(self.editor.result, result)
+        self.assertEqual(self.editor.view, "compare")
+        self.assertEqual(self.editor.boxes, [[0, 0.7, 1, 1]])
+        self.editor.crop(1, 2, 120, 100)
+        self.editor.openFile(self.urls[1])
+        self.assertFalse(self.editor.state["cropped"])
+
+    def test_folder_memory(self):
+        save = self.root / "单张导出"
+        batch = self.root / "批量输出"
+        save.mkdir()
+        batch.mkdir()
+        self.editor.openFile(self.urls[0])
+        self.assertEqual(Path(self.editor.suggestedOutput().toLocalFile()).parent, self.root)
+        self.editor.result = self.editor.source.copy()
+        self.editor.save(QUrl.fromLocalFile(str(save / "结果.png")))
+        self.editor.future.result(timeout=10)
+        self.editor.poll()
+        self.setup.begin(self.urls[1:], True)
+        self.editor.startBatch(QUrl.fromLocalFile(str(batch)))
+        self.editor.future.result(timeout=10)
+        self.editor.poll()
+        reopened = Editor(PreviewImages())
+        self.addCleanup(reopened.shutdown)
+        for key, expected in [("input", self.root), ("save", save), ("batch", batch)]:
+            self.assertEqual(Path(reopened.dialogFolder(key).toLocalFile()), expected)
+        self.assertEqual(Path(reopened.suggestedOutput().toLocalFile()).parent, save)
+        batch.rename(self.root / "已改名")
+        self.assertEqual(Path(reopened.dialogFolder("batch").toLocalFile()), self.root)
+
+    def preview(self):
+        self.setup.job.result(timeout=10)
+        self.setup.poll()
+        self.assertTrue(self.setup.url)
+
+    def test_start_without_source_and_match_preview(self):
+        self.setup.begin(self.urls, True)
+        self.preview()
+        self.assertIsNone(self.editor.source)
+        self.assertEqual(self.setup.scope, "bottom")
+        overlay = self.editor.previews.images["mask"]
+        expected = np.asarray(ImageQt.fromqimage(overlay).getchannel("A"))
+        self.assertTrue(expected.any())
+        self.setup.select(1)
+        self.preview()
+        self.assertFalse(self.setup.overlay)
+        self.editor.worker.infer = Mock(side_effect=lambda image, mask: (image.copy(), {}))
+        self.editor.startBatch(QUrl.fromLocalFile(str(self.root)))
+        self.setup.discard()
+        summary = self.editor.future.result(timeout=10)
+        self.assertEqual(summary[1:5], (1, 1, 0, 0))
+        np.testing.assert_array_equal(self.editor.worker.infer.call_args.args[1], expected)
+        self.editor.poll()
+
+    def test_separate_boxes_and_mode_switch(self):
+        self.editor.boxes = [[0.1, 0.2, 0.3, 0.4]]
+        self.editor.preset = [[0, 0.8, 1, 1]]
+        self.setup.begin(self.urls, True)
+        self.setup.setScope("full")
+        self.setup.setMode(False)
+        self.setup.setScope("full")
+        self.editor.startBatch(QUrl.fromLocalFile(str(self.root)))
+        self.assertIsNone(self.editor.future)
+        self.preview()
+        self.setup.addBox(0.8, 0.9, 0.1, 0.6)
+        self.setup.select(1)
+        self.preview()
+        self.assertEqual(self.setup.boxes(), [[0.1, 0.6, 0.8, 0.9]])
+        self.setup.setScope("current")
+        self.setup.removeBox(0)
+        self.assertTrue(self.editor.boxes)
+        self.setup.setScope("preset")
+        self.assertEqual(self.setup.boxes(), self.editor.preset)
+        self.setup.setMode(True)
+        self.assertEqual(self.setup.scope, "full")
+        self.setup.discard()
+        self.assertFalse(self.setup.files)
+        self.assertFalse(self.editor.previews.images)
 
 
 if __name__ == "__main__":

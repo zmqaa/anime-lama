@@ -3,6 +3,7 @@ __pycache__/
 models/*.pt
 models/*.part
 desktop-preset.json
+desktop-folders.ini
 *.py[cod]
 .pytest_cache/
 .ruff_cache/

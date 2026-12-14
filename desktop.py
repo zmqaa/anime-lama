@@ -7,7 +7,7 @@ import sys
 import tempfile
 from threading import Event
 
-from PySide6.QtCore import QByteArray, QMimeData, QObject, Property, QTimer, QUrl, Signal, Slot, Qt
+from PySide6.QtCore import QByteArray, QMimeData, QObject, Property, QSettings, QTimer, QUrl, Signal, Slot, Qt
 from PySide6.QtGui import QGuiApplication, QIcon, QImage
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickImageProvider
@@ -17,6 +17,7 @@ from PIL import Image, ImageOps, ImageQt
 
 DIRECTORY = Path(__file__).resolve().parent
 PRESET = DIRECTORY / "desktop-preset.json"
+FOLDERS = DIRECTORY / "desktop-folders.ini"
 CLIPBOARD_FILENAME = "application/x-anime-lama-filename"
 
 
@@ -37,6 +38,19 @@ def make_mask(size, boxes):
     for rect in pixel_boxes(size, boxes):
         mask.paste(255, rect)
     return mask
+
+
+def save_png(image, path):
+    metadata = {k: image.info[k] for k in ("icc_profile", "exif", "dpi") if k in image.info}
+    image.save(path, format="PNG", optimize=True, **metadata)
+    return path
+
+
+def batch_mask(image, boxes, subtitles):
+    if subtitles:
+        from subtitles import batch_subtitle_mask
+        return batch_subtitle_mask(image, pixel_boxes(image.size, boxes))
+    return make_mask(image.size, boxes)
 
 
 class GpuWorker:
@@ -63,11 +77,7 @@ class GpuWorker:
 
     def batch_one(self, file, boxes, target, subtitles):
         with open_image(file) as image:
-            if subtitles:
-                from subtitles import batch_subtitle_mask
-                mask = batch_subtitle_mask(image, pixel_boxes(image.size, boxes))
-            else:
-                mask = make_mask(image.size, boxes)
+            mask = batch_mask(image, boxes, subtitles)
             repair = mask.getbbox() is not None
             if not repair:
                 target = target.with_suffix(file.suffix)
@@ -75,7 +85,7 @@ class GpuWorker:
             try:
                 if repair:
                     output, _ = self.infer(image, mask)
-                    output.save(partial, format="PNG", **output.info)
+                    save_png(output, partial)
                 else:
                     shutil.copyfile(file, partial)
                 partial.rename(target)
@@ -154,6 +164,159 @@ class PreviewImages(QQuickImageProvider):
         return image
 
 
+def batch_preview(path, boxes, subtitles):
+    with open_image(path) as image:
+        mask = batch_mask(image, boxes, subtitles)
+        overlay = Image.new("RGBA", image.size, "#ff244f")
+        overlay.putalpha(mask)
+        return image.convert("RGBA"), overlay, mask.getbbox() is not None
+
+
+class BatchSetup(QObject):
+    changed = Signal()
+    sourceChanged = Signal()
+    opened = Signal()
+
+    def __init__(self, editor):
+        super().__init__(editor)
+        self.editor = editor
+        self.files = []
+        self.index = self.version = 0
+        self.subtitles = True
+        self.scope = "bottom"
+        self.subtitle_scope = "bottom"
+        self.custom = []
+        self.size = (0, 0)
+        self.status = self.url = self.overlay = ""
+        self.job = None
+        self.timer = QTimer(self, interval=40)
+        self.timer.timeout.connect(self.poll)
+
+    def boxes(self):
+        if self.scope == "bottom":
+            return [[0, 0.7, 1, 1]]
+        if self.scope == "full":
+            return [[0, 0, 1, 1]]
+        return self.custom.copy()
+
+    @Property("QVariantMap", notify=changed)
+    def state(self):
+        return dict(total=len(self.files), index=self.index, subtitles=self.subtitles,
+                    name=self.files[self.index].name if self.files else "",
+                    scope=self.scope, boxes=self.boxes(), sourceUrl=self.url, resultUrl="",
+                    overlay=self.overlay, hasImage=bool(self.url), imageWidth=self.size[0],
+                    imageHeight=self.size[1], status=self.status, busy=False, round=1,
+                    view="source" if self.scope == "custom" else "search")
+
+    @Slot("QVariantList", bool)
+    def begin(self, urls, subtitles):
+        files = [Path(url.toLocalFile()) for url in urls if url.isLocalFile()]
+        if not files or self.editor.future is not None:
+            return
+        self.files = files
+        self.editor.remember_folder("input", files[0].parent)
+        self.subtitles = subtitles
+        self.subtitle_scope = "bottom"
+        self.scope = "bottom" if subtitles else "custom"
+        self.custom = []
+        self.select(0)
+        self.opened.emit()
+
+    @Slot(int)
+    def select(self, index):
+        if 0 <= index < len(self.files):
+            self.index = index
+            self.url = ""
+            self.sourceChanged.emit()
+            self.refresh()
+
+    @Slot(bool)
+    def setMode(self, subtitles):
+        if self.subtitles == subtitles:
+            return
+        if self.subtitles:
+            self.subtitle_scope = self.scope
+        self.subtitles = subtitles
+        self.setScope(self.subtitle_scope if subtitles else "custom")
+
+    @Slot(str)
+    def setScope(self, scope):
+        if scope in ("preset", "current"):
+            self.custom = list(self.editor.preset if scope == "preset" else self.editor.boxes)
+            scope = "custom"
+        if scope != "custom" and (not self.subtitles or scope not in ("full", "bottom")):
+            return
+        self.scope = scope
+        self.refresh()
+
+    @Slot(float, float, float, float)
+    def addBox(self, x1, y1, x2, y2):
+        if self.scope != "custom" or not self.url:
+            return
+        left, right = sorted((x1, x2))
+        top, bottom = sorted((y1, y2))
+        if (right - left) * self.size[0] >= 2 and (bottom - top) * self.size[1] >= 2:
+            self.custom.append([left, top, right, bottom])
+            self.refresh()
+
+    @Slot(int)
+    def removeBox(self, index):
+        if 0 <= index < len(self.custom):
+            self.custom.pop(index)
+            self.refresh()
+
+    @Slot()
+    def clear(self):
+        self.custom = []
+        self.refresh()
+
+    def refresh(self):
+        self.version += 1
+        self.overlay = ""
+        self.status = "正在计算预览…"
+        if self.job:
+            self.job.cancel()
+        self.job = self.editor.executor.submit(batch_preview, self.files[self.index],
+                                               self.boxes(), self.subtitles)
+        self.timer.start()
+        self.changed.emit()
+
+    def poll(self):
+        if not self.job.done():
+            return
+        self.timer.stop()
+        job, self.job = self.job, None
+        try:
+            image, overlay, hit = job.result()
+            self.size = image.size
+            if not self.url:
+                self.editor.previews.set_image("batch", image)
+                self.url = f"image://preview/batch/{self.version}"
+            if hit:
+                self.editor.previews.set_image("mask", overlay)
+                self.overlay = f"image://preview/mask/{self.version}"
+                self.status = "红色为本张待修复区域" if self.subtitles else "每张图片都将重绘整个选区"
+            elif self.boxes():
+                self.status = "本张未检测到字幕，将保留原图"
+            else:
+                self.status = "在图上拖动框选，右键删除"
+        except Exception as exc:
+            self.status = f"无法预览，请切换图片 · {exc}"
+        self.changed.emit()
+
+    @Slot()
+    def discard(self):
+        self.timer.stop()
+        if self.job:
+            self.job.cancel()
+            self.job = None
+        self.files = []
+        self.url = self.overlay = ""
+        self.changed.emit()
+        for key in ("batch", "mask"):
+            self.editor.previews.set_image(key, None)
+
+
 class Editor(QObject):
     changed = Signal()
     sourceChanged = Signal()
@@ -163,9 +326,11 @@ class Editor(QObject):
     def __init__(self, previews):
         super().__init__()
         self.previews = previews
+        self.folders = QSettings(str(FOLDERS), QSettings.Format.IniFormat)
         self.worker = GpuWorker()
         self.subtitle_mode = True
         self.executor = ThreadPoolExecutor(max_workers=1)
+        self.setup = BatchSetup(self)
         self.timer = QTimer(self, interval=40)
         self.timer.timeout.connect(self.poll)
         self.future = self.on_done = None
@@ -174,6 +339,7 @@ class Editor(QObject):
         self.batch_info = {}
         self.source = self.result = None
         self.latest_repair = None
+        self.before_crop = None
         self.source_path = None
         self.source_filename = ""
         self.source_url = self.result_url = ""
@@ -200,12 +366,13 @@ class Editor(QObject):
             "subtitleMode": self.subtitle_mode,
             "hasImage": self.source is not None,
             "hasResult": self.result is not None,
+            "cropped": self.before_crop is not None,
             "canCopy": self.latest_repair is not None,
             "sourceUrl": self.source_url,
             "resultUrl": self.result_url,
             "view": self.view,
             "boxes": self.boxes,
-            "canUndo": bool(self.undo_history),
+            "canUndo": bool(self.undo_history) or self.before_crop is not None,
             "canRedo": bool(self.redo_history),
             "presetCount": len(self.preset) if self.preset else 0,
             "usePreset": self.use_preset,
@@ -226,15 +393,13 @@ class Editor(QObject):
         self.message.emit(title, text)
 
     def set_source(self, image, path=None, *, filename="", next_round=False):
+        self.before_crop = None
         if not next_round:
             self.latest_repair = None
             self.source_path = path
             self.source_filename = path.name if path else filename
             self.name = Path(self.source_filename).stem if self.source_filename else "clipboard"
-        self.source = image
-        self.source_version += 1
-        self.previews.set_image("source", image)
-        self.source_url = f"image://preview/source/{self.source_version}"
+        self.show_source(image)
         self.round = self.round + 1 if next_round else 1
         self.boxes = list(self.preset) if not next_round and self.use_preset else []
         self.undo_history = [[]] if self.boxes else []
@@ -246,6 +411,45 @@ class Editor(QObject):
         )
         self.sourceChanged.emit()
 
+    def show_source(self, image):
+        self.source = image
+        self.source_version += 1
+        self.previews.set_image("source", image)
+        self.source_url = f"image://preview/source/{self.source_version}"
+
+    @Slot(int, int, int, int)
+    def crop(self, left, top, right, bottom):
+        image = self.result or self.source
+        if self.future is not None or image is None:
+            return
+        if not (0 <= left < right <= image.width and 0 <= top < bottom <= image.height):
+            return
+        mode = "RGBA" if "A" in image.getbands() or "transparency" in image.info else "RGB"
+        cropped = image.crop((left, top, right, bottom)).convert(mode)
+        if self.before_crop is None:
+            self.before_crop = (self.source, self.result, self.latest_repair, self.view,
+                                self.boxes, self.undo_history, self.redo_history, self.inference)
+        self.show_source(cropped)
+        self.latest_repair = cropped
+        self.boxes, self.undo_history, self.redo_history = [], [], []
+        self.reset_result()
+        self.set_status("已裁剪 · Ctrl+C 复制 · Ctrl+S 保存 · Ctrl+Z 恢复裁剪前画面")
+        self.sourceChanged.emit()
+
+    @Slot()
+    def restoreCrop(self):
+        if self.future is not None or self.before_crop is None:
+            return
+        self.reset_result()
+        (source, result, self.latest_repair, self.view, self.boxes,
+         self.undo_history, self.redo_history, self.inference) = self.before_crop
+        self.before_crop = None
+        self.show_source(source)
+        if result is not None:
+            self.show_result(result)
+        self.set_status("已恢复裁剪前画面")
+        self.sourceChanged.emit()
+
     @Slot(QUrl)
     def openFile(self, url):
         if self.future is not None or not url.isLocalFile():
@@ -253,6 +457,7 @@ class Editor(QObject):
         path = Path(url.toLocalFile())
         try:
             self.set_source(open_image(path), path)
+            self.remember_folder("input", path.parent)
         except (OSError, ValueError) as exc:
             self.show_message("打不开图片", str(exc))
 
@@ -300,6 +505,8 @@ class Editor(QObject):
 
     def boxes_changed(self):
         self.reset_result()
+        if self.before_crop is not None:
+            self.latest_repair = self.source
         self.set_status("按 Enter 开始修复" if self.boxes else "在画布上拖动框选字幕")
 
     @Slot(float, float, float, float)
@@ -324,6 +531,8 @@ class Editor(QObject):
             self.redo_history.append(self.boxes)
             self.boxes = self.undo_history.pop()
             self.boxes_changed()
+        elif self.before_crop is not None:
+            self.restoreCrop()
 
     @Slot()
     def redo(self):
@@ -386,12 +595,16 @@ class Editor(QObject):
         self.submit(self.worker.repair, self.finished, "正在修复…",
                     self.source, self.boxes.copy(), self.subtitle_mode)
 
-    def finished(self, output):
-        self.result, stats = output
-        self.latest_repair = self.result
+    def show_result(self, result):
+        self.result = result
         self.result_version += 1
         self.previews.set_image("result", self.result)
         self.result_url = f"image://preview/result/{self.result_version}"
+
+    def finished(self, output):
+        result, stats = output
+        self.show_result(result)
+        self.latest_repair = result
         self.view = "compare"
         device = "CPU" if stats["device"] == "cpu" else "GPU"
         self.inference = f"{device} {stats['image_inference_seconds']:.2f} 秒"
@@ -424,13 +637,17 @@ class Editor(QObject):
         except Exception as exc:
             self.show_message("处理失败", str(exc))
 
-    @Slot("QVariantList", QUrl, bool)
-    def batch(self, urls, destination, subtitles):
+    @Property(QObject, constant=True)
+    def batchSetup(self):
+        return self.setup
+
+    @Slot(QUrl)
+    def startBatch(self, destination):
         if self.future is not None or not destination.isLocalFile():
             return
-        files = [Path(url.toLocalFile()) for url in urls if url.isLocalFile()]
-        boxes = self.boxes or self.preset
+        files, boxes, subtitles = self.setup.files, self.setup.boxes(), self.setup.subtitles
         if boxes and files:
+            self.remember_folder("batch", Path(destination.toLocalFile()))
             self.batch_cancel = Event()
             self.batch_updates = SimpleQueue()
             self.batch_info = dict(total=len(files), done=0, name="正在准备…", counts="",
@@ -457,33 +674,51 @@ class Editor(QObject):
         self.message.emit("批量处理已取消" if pending else "批量处理完成",
                           "\n".join([text, str(folder), note]))
 
+    def remember_folder(self, key, path):
+        if path.is_dir() and self.folders.value(key) != str(path):
+            self.folders.setValue(key, str(path))
+            self.folders.sync()
+
+    @Slot(str, result=QUrl)
+    def dialogFolder(self, key):
+        saved = self.folders.value(key)
+        if saved and Path(saved).is_dir():
+            return QUrl.fromLocalFile(saved)
+        if key == "save" and self.source_path and self.source_path.parent.is_dir():
+            return QUrl.fromLocalFile(str(self.source_path.parent))
+        if key != "input":
+            return self.dialogFolder("input")
+        pictures = Path.home() / "Pictures"
+        return QUrl.fromLocalFile(str(pictures if pictures.is_dir() else Path.home()))
+
     @Slot(result=QUrl)
     def suggestedOutput(self):
-        directory = self.source_path.parent if self.source_path else Path.home() / "Pictures"
-        if not directory.is_dir():
-            directory = Path.home()
-        return QUrl.fromLocalFile(str(directory / f"{self.name}-repaired.png"))
+        directory = Path(self.dialogFolder("save").toLocalFile())
+        suffix = "cropped" if self.before_crop is not None else "repaired"
+        return QUrl.fromLocalFile(str(directory / f"{self.name}-{suffix}.png"))
 
     @Slot(QUrl)
     def save(self, url):
-        if self.future is not None or self.result is None or not url.isLocalFile():
+        image = self.result or (self.source if self.before_crop is not None else None)
+        if self.future is not None or image is None or not url.isLocalFile():
             return
         output = Path(url.toLocalFile())
         if output.suffix.lower() != ".png" or (self.source_path and output.resolve() == self.source_path.resolve()):
             self.show_message("无法保存", "请选择一个与原图不同的 PNG 路径。")
             return
-        try:
-            self.result.save(output, **self.result.info)
-            self.set_status(f"已保存 {output.name}")
-            self.toast.emit(f"已导出 {output.name}")
-        except OSError as exc:
-            self.show_message("无法保存", str(exc))
+        self.submit(save_png, self.saved, "正在无损压缩并保存 PNG…", image, output)
+
+    def saved(self, output):
+        self.remember_folder("save", output.parent)
+        self.set_status(f"已保存 {output.name}")
+        self.toast.emit(f"已导出 {output.name}")
 
     @Slot()
     def copy(self):
         if self.latest_repair is not None:
             mime = QMimeData()
-            mime.setImageData(ImageQt.ImageQt(self.latest_repair.convert("RGBA")))
+            # Give the clipboard a native QImage with its own pixel buffer.
+            mime.setImageData(ImageQt.ImageQt(self.latest_repair.convert("RGBA")).copy())
             if self.source_filename:
                 mime.setData(CLIPBOARD_FILENAME, QByteArray(self.source_filename.encode("utf-8")))
             QGuiApplication.clipboard().setMimeData(mime)
@@ -499,6 +734,7 @@ class Editor(QObject):
         return False
 
     def shutdown(self):
+        self.setup.discard()
         self.timer.stop()
         self.executor.shutdown()
 

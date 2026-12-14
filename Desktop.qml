@@ -8,7 +8,7 @@ ApplicationWindow {
     required property QtObject editor
     readonly property var ui: editor.state
     readonly property bool canRepair: !ui.busy && ui.boxes.length > 0
-    readonly property bool canExport: !ui.busy && ui.hasResult
+    readonly property bool canExport: !ui.busy && (ui.hasResult || ui.cropped)
     readonly property color bgBase: "#141416"
     readonly property color bgChrome: "#1D1D20"
     readonly property color bgElevated: "#252528"
@@ -46,6 +46,7 @@ ApplicationWindow {
 
     function chooseOutput() {
         if (canExport) {
+            saveDialog.currentFolder = editor.dialogFolder("save")
             saveDialog.selectedFile = editor.suggestedOutput()
             saveDialog.open()
         }
@@ -66,7 +67,8 @@ ApplicationWindow {
     }
 
     // Global keyboard shortcuts
-    Shortcut { sequence: "Ctrl+O"; enabled: !window.ui.busy; onActivated: openDialog.open() }
+    Shortcut { sequence: "C"; enabled: window.ui.hasImage && !window.ui.busy; onActivated: cropWindow.begin() }
+    Shortcut { sequence: "Ctrl+O"; enabled: !window.ui.busy; onActivated: openDialog.choose() }
     Shortcut { sequence: "Ctrl+V"; enabled: !window.ui.busy; onActivated: window.editor.paste() }
     Shortcut { sequences: ["Return", "Enter"]; enabled: window.canRepair; onActivated: window.editor.run() }
     Shortcut { sequence: "Ctrl+Z"; enabled: !window.ui.busy && window.ui.canUndo; onActivated: window.editor.undo() }
@@ -104,8 +106,79 @@ ApplicationWindow {
     }
 
     // Dialogs
+    ApplicationWindow {
+        id: cropWindow
+        objectName: "cropWindow"
+        transientParent: window
+        modality: Qt.WindowModal
+        title: window.ui.hasResult ? "裁剪修复结果" : "裁剪图片"
+        color: window.bgBase
+        palette: window.palette
+        font: window.font
+        width: Math.min(window.width, 1180)
+        height: Math.min(window.height, 760)
+        minimumWidth: 540
+        minimumHeight: 380
+        onVisibleChanged: {
+            if (!visible && window.visible)
+                Qt.callLater(() => window.requestActivate())
+        }
+
+        function begin() {
+            cropCanvas.selection = Qt.rect(0, 0, 0, 0)
+            cropCanvas.resetZoom()
+            show()
+        }
+        function applyCrop() {
+            const r = cropCanvas.selection
+            if (r.width && r.height) {
+                close()
+                window.editor.crop(r.x, r.y, r.x + r.width, r.y + r.height)
+            }
+        }
+        Shortcut { sequence: "Escape"; onActivated: cropWindow.close() }
+        Shortcut { sequences: ["Return", "Enter"]; onActivated: cropWindow.applyCrop() }
+        EditorCanvas {
+            id: cropCanvas
+            anchors.fill: parent
+            editor: window.editor
+            cropMode: true
+            document: ({
+                hasImage: cropWindow.visible && window.ui.hasImage,
+                imageWidth: window.ui.imageWidth, imageHeight: window.ui.imageHeight,
+                sourceUrl: cropWindow.visible ? (window.ui.resultUrl || window.ui.sourceUrl) : "",
+                resultUrl: "", view: "source", boxes: [], busy: false, status: "", round: 1
+            })
+        }
+        footer: Rectangle {
+            height: 56
+            color: window.bgChrome
+            RowLayout {
+                anchors.fill: parent
+                anchors.margins: 11
+                Label {
+                    Layout.fillWidth: true
+                    color: window.textSecondary
+                    text: cropCanvas.selection.width
+                        ? cropCanvas.selection.width + " × " + cropCanvas.selection.height + " px  ·  拖动可重新框选"
+                        : "拖动框选要保留的部分"
+                }
+                EditorButton { text: "取消"; hint: "Esc"; onClicked: cropWindow.close() }
+                EditorButton {
+                    text: "确认裁剪"
+                    emphasis: "primary"
+                    enabled: cropCanvas.selection.width > 0
+                    onClicked: cropWindow.applyCrop()
+                }
+            }
+        }
+    }
     FileDialog {
         id: openDialog
+        function choose() {
+            currentFolder = window.editor.dialogFolder("input")
+            open()
+        }
         title: "打开图片"
         nameFilters: ["图片 (*.png *.jpg *.jpeg *.webp *.bmp)", "所有文件 (*)"]
         onAccepted: window.editor.openFile(selectedFile)
@@ -120,16 +193,173 @@ ApplicationWindow {
     }
     FileDialog {
         id: batchDialog
+        function choose(withSubtitles) {
+            subtitles = withSubtitles
+            currentFolder = window.editor.dialogFolder("input")
+            open()
+        }
         property bool subtitles: true
         title: subtitles ? "选择图片 · 未检测到字幕时保留原图" : "选择图片 · 每张均修复整个框选区域"
         fileMode: FileDialog.OpenFiles
         nameFilters: openDialog.nameFilters
-        onAccepted: batchDestination.open()
+        onAccepted: window.editor.batchSetup.begin(selectedFiles, subtitles)
     }
-    FolderDialog {
-        id: batchDestination
-        title: "选择批量输出目录"
-        onAccepted: window.editor.batch(batchDialog.selectedFiles, selectedFolder, batchDialog.subtitles)
+    ApplicationWindow {
+        id: batchWindow
+        objectName: "batchWindow"
+        readonly property QtObject setup: window.editor.batchSetup
+        readonly property var dataState: setup.state
+        title: "批量处理 — Anime LaMa"
+        transientParent: window
+        modality: Qt.WindowModal
+        width: Math.min(window.width, 1180)
+        height: Math.min(window.height, 760)
+        minimumWidth: 820
+        minimumHeight: 500
+        color: window.bgBase
+        palette: window.palette
+        font: window.font
+        onClosing: setup.discard()
+        Connections {
+            target: batchWindow.setup
+            function onOpened() {
+                maskToggle.checked = true
+                batchWindow.show()
+            }
+        }
+        Shortcut { sequence: "Escape"; onActivated: batchWindow.close() }
+        Shortcut { sequence: "Left"; onActivated: batchWindow.setup.select(batchWindow.dataState.index - 1) }
+        Shortcut { sequence: "Right"; onActivated: batchWindow.setup.select(batchWindow.dataState.index + 1) }
+        FolderDialog {
+            id: outputFolder
+            title: "选择输出目录并开始批量处理"
+            onAccepted: {
+                window.editor.startBatch(selectedFolder)
+                batchWindow.close()
+            }
+        }
+        header: Rectangle {
+            height: 56
+            color: window.bgChrome
+            RowLayout {
+                anchors.fill: parent
+                anchors.margins: 11
+                spacing: 4
+                EditorButton {
+                    text: "字幕消除"
+                    checked: batchWindow.dataState.subtitles
+                    onClicked: batchWindow.setup.setMode(true)
+                }
+                EditorButton {
+                    text: "区域消除"
+                    checked: !batchWindow.dataState.subtitles
+                    onClicked: batchWindow.setup.setMode(false)
+                }
+                Divider {}
+                EditorButton {
+                    text: "底部 30%"
+                    visible: batchWindow.dataState.subtitles
+                    checked: batchWindow.dataState.scope === "bottom"
+                    onClicked: batchWindow.setup.setScope("bottom")
+                }
+                EditorButton {
+                    text: "全图"
+                    visible: batchWindow.dataState.subtitles
+                    checked: batchWindow.dataState.scope === "full"
+                    onClicked: batchWindow.setup.setScope("full")
+                }
+                EditorButton {
+                    text: "自定义"
+                    checked: batchWindow.dataState.scope === "custom"
+                    onClicked: batchWindow.setup.setScope("custom")
+                }
+                EditorButton {
+                    text: "用单张选框"
+                    visible: window.ui.boxes.length > 0
+                    onClicked: batchWindow.setup.setScope("current")
+                }
+                EditorButton {
+                    text: "用预设"
+                    visible: window.ui.presetCount > 0
+                    onClicked: batchWindow.setup.setScope("preset")
+                }
+                EditorButton {
+                    text: "清空"
+                    visible: batchWindow.dataState.scope === "custom"
+                    enabled: batchWindow.dataState.boxes.length > 0
+                    onClicked: batchWindow.setup.clear()
+                }
+                Item { Layout.fillWidth: true }
+                EditorButton {
+                    id: maskToggle
+                    text: "蒙版"
+                    checkable: true
+                    tooltip: "切换红色修复范围预览"
+                }
+            }
+        }
+        EditorCanvas {
+            anchors.fill: parent
+            editor: batchWindow.setup
+            document: batchWindow.dataState
+            showMask: maskToggle.checked
+        }
+        footer: Rectangle {
+            height: 96
+            color: window.bgChrome
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: 11
+                RowLayout {
+                    EditorButton {
+                        text: "上一张"
+                        compact: true
+                        enabled: batchWindow.dataState.index > 0
+                        onClicked: batchWindow.setup.select(batchWindow.dataState.index - 1)
+                    }
+                    Label { text: (batchWindow.dataState.index + 1) + " / " + batchWindow.dataState.total }
+                    EditorButton {
+                        text: "下一张"
+                        compact: true
+                        enabled: batchWindow.dataState.index + 1 < batchWindow.dataState.total
+                        onClicked: batchWindow.setup.select(batchWindow.dataState.index + 1)
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: batchWindow.dataState.name
+                        textFormat: Text.PlainText
+                        elide: Text.ElideMiddle
+                        color: window.textSecondary
+                    }
+                    Label {
+                        Layout.maximumWidth: batchWindow.width * 0.46
+                        text: !maskToggle.checked && batchWindow.dataState.overlay
+                            ? "已隐藏蒙版 · 仍按蒙版修复" : batchWindow.dataState.status
+                        elide: Text.ElideRight
+                        color: "#FFA9AF"
+                    }
+                }
+                RowLayout {
+                    Label {
+                        Layout.fillWidth: true
+                        color: window.textSecondary
+                        text: batchWindow.dataState.subtitles
+                            ? "在蓝框内逐张检测字幕，未命中时保留原图"
+                            : "蓝框按比例应用到全部图片，框内将全部重绘"
+                    }
+                    EditorButton { text: "取消"; onClicked: batchWindow.close() }
+                    EditorButton {
+                        text: "选择输出目录并开始…"
+                        emphasis: "primary"
+                        enabled: batchWindow.dataState.boxes.length > 0 && !window.ui.busy
+                        onClicked: {
+                            outputFolder.currentFolder = window.editor.dialogFolder("batch")
+                            outputFolder.open()
+                        }
+                    }
+                }
+            }
+        }
     }
     Popup {
         id: batchProgress
@@ -288,7 +518,7 @@ ApplicationWindow {
                     iconName: "open"
                     tooltip: "打开本地图片 (Ctrl+O)"
                     enabled: !window.ui.busy
-                    onClicked: openDialog.open()
+                    onClicked: openDialog.choose()
                 }
 
                 EditorButton {
@@ -429,6 +659,19 @@ ApplicationWindow {
                     }
 
                     ToolEntry {
+                        text: window.ui.hasResult ? "裁剪修复结果…    C" : "裁剪图片…    C"
+                        icon.name: "box"
+                        enabled: window.ui.hasImage && !window.ui.busy
+                        onTriggered: cropWindow.begin()
+                    }
+                    ToolEntry {
+                        visible: window.ui.cropped
+                        text: "恢复裁剪前画面"
+                        icon.name: "undo"
+                        enabled: !window.ui.busy
+                        onTriggered: window.editor.restoreCrop()
+                    }
+                    ToolEntry {
                         text: "保存当前框选为预设"
                         icon.name: "bookmark"
                         enabled: window.canRepair
@@ -444,20 +687,14 @@ ApplicationWindow {
                     ToolEntry {
                         text: "批量字幕消除…"
                         icon.name: "batch"
-                        enabled: window.canRepair || (!window.ui.busy && window.ui.presetCount > 0)
-                        onTriggered: {
-                            batchDialog.subtitles = true
-                            batchDialog.open()
-                        }
+                        enabled: !window.ui.busy
+                        onTriggered: batchDialog.choose(true)
                     }
                     ToolEntry {
                         text: "批量区域消除（整框）…"
                         icon.name: "batch"
-                        enabled: window.canRepair || (!window.ui.busy && window.ui.presetCount > 0)
-                        onTriggered: {
-                            batchDialog.subtitles = false
-                            batchDialog.open()
-                        }
+                        enabled: !window.ui.busy
+                        onTriggered: batchDialog.choose(false)
                     }
                     MenuSeparator {
                         padding: 4
@@ -478,7 +715,7 @@ ApplicationWindow {
                     ToolEntry {
                         text: "重新修复"
                         icon.name: "refresh"
-                        enabled: window.canExport && window.canRepair
+                        enabled: window.ui.hasResult && window.canRepair
                         onTriggered: window.editor.run()
                     }
                     ToolEntry {
@@ -520,11 +757,12 @@ ApplicationWindow {
                 compact: true
                 Layout.leftMargin: 6
                 Layout.preferredWidth: 84
-                text: window.ui.busy ? "处理中…" : window.ui.hasResult ? "导出 PNG" : "修复"
-                tooltip: window.ui.hasResult ? "导出 PNG (Ctrl+S)" : "修复选区 (Enter)"
+                readonly property bool exporting: window.ui.hasResult || (window.ui.cropped && !window.ui.boxes.length)
+                text: window.ui.busy ? "处理中…" : exporting ? "导出 PNG" : "修复"
+                tooltip: exporting ? "导出 PNG (Ctrl+S)" : "修复选区 (Enter)"
                 emphasis: "primary"
                 enabled: window.canRepair || window.canExport
-                onClicked: window.ui.hasResult ? window.chooseOutput() : window.editor.run()
+                onClicked: exporting ? window.chooseOutput() : window.editor.run()
             }
         }
     }
@@ -557,7 +795,7 @@ ApplicationWindow {
                 hint: "Ctrl+O"
                 emphasis: "outline"
                 enabled: !window.ui.busy
-                onClicked: openDialog.open()
+                onClicked: openDialog.choose()
             }
             EditorButton {
                 text: "粘贴截图"
@@ -566,6 +804,13 @@ ApplicationWindow {
                 emphasis: "outline"
                 enabled: !window.ui.busy
                 onClicked: window.editor.paste()
+            }
+            EditorButton {
+                text: "批量处理"
+                iconName: "batch"
+                emphasis: "outline"
+                enabled: !window.ui.busy
+                onClicked: batchDialog.choose(true)
             }
         }
     }
@@ -580,7 +825,10 @@ ApplicationWindow {
         }
         onDropped: drop => {
             if (drop.hasUrls && drop.urls.length > 0) {
-                window.editor.openFile(drop.urls[0])
+                if (drop.urls.length > 1)
+                    window.editor.batchSetup.begin(drop.urls, true)
+                else
+                    window.editor.openFile(drop.urls[0])
                 drop.acceptProposedAction()
             }
         }
@@ -606,7 +854,7 @@ ApplicationWindow {
             Label {
                 id: dropLabel
                 anchors.centerIn: parent
-                text: "松开鼠标以载入图片"
+                text: "松开载入图片 · 多张进入批量处理"
                 font.pixelSize: 14
                 font.weight: Font.DemiBold
                 color: "#EEF2FA"

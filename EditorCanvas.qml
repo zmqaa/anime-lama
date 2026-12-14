@@ -6,6 +6,9 @@ Item {
     id: canvas
     required property QtObject editor
     required property var document
+    property bool showMask: true
+    property bool cropMode: false
+    property rect selection: Qt.rect(0, 0, 0, 0)
     property bool panMode: false
     property bool spacePan: false
     readonly property bool effectivePan: panMode || spacePan
@@ -144,9 +147,18 @@ Item {
             }
         }
 
+        Image {
+            anchors.fill: parent
+            source: canvas.document.overlay || ""
+            visible: canvas.showMask
+            opacity: 0.72
+            cache: false
+            mipmap: true
+        }
+
         // Committed selection boxes
         Repeater {
-            model: canvas.document.view === "source" ? canvas.document.boxes : []
+            model: canvas.document.view === "source" || canvas.document.view === "search" ? canvas.document.boxes : []
             delegate: Rectangle {
                 id: boxItem
                 required property var modelData
@@ -157,8 +169,8 @@ Item {
                 y: modelData[1] * imageLayer.height
                 width: (modelData[2] - modelData[0]) * imageLayer.width
                 height: (modelData[3] - modelData[1]) * imageLayer.height
-                color: isHovered ? "#38F16666" : "#2AF16666"
-                border.color: isHovered ? "#FFB6AC" : "#FF8880"
+                color: canvas.document.overlay !== undefined ? "transparent" : isHovered ? "#38F16666" : "#2AF16666"
+                border.color: canvas.document.overlay !== undefined ? "#8BAAFF" : isHovered ? "#FFB6AC" : "#FF8880"
                 border.width: isHovered ? 2 : 1.5
                 radius: 2
 
@@ -195,6 +207,24 @@ Item {
             }
         }
 
+        Item {
+            anchors.fill: parent
+            visible: canvas.cropMode && canvas.selection.width > 0 && !draftBox.visible
+            Rectangle {
+                id: kept
+                x: canvas.selection.x * canvas.displayScale
+                y: canvas.selection.y * canvas.displayScale
+                width: canvas.selection.width * canvas.displayScale
+                height: canvas.selection.height * canvas.displayScale
+                color: "transparent"
+                border.color: "white"
+            }
+            Rectangle { width: parent.width; height: kept.y; color: "#99000000" }
+            Rectangle { width: parent.width; y: kept.y + kept.height; height: parent.height - y; color: "#99000000" }
+            Rectangle { width: kept.x; y: kept.y; height: kept.height; color: "#99000000" }
+            Rectangle { x: kept.x + kept.width; width: parent.width - x; y: kept.y; height: kept.height; color: "#99000000" }
+        }
+
         // Active drag box + live pixel dimensions pill
         Rectangle {
             id: draftBox
@@ -203,8 +233,8 @@ Item {
             y: Math.min(canvas.firstPoint.y, canvas.lastPoint.y) * imageLayer.height
             width: Math.abs(canvas.lastPoint.x - canvas.firstPoint.x) * imageLayer.width
             height: Math.abs(canvas.lastPoint.y - canvas.firstPoint.y) * imageLayer.height
-            color: "#38F16666"
-            border.color: "#FFA198"
+            color: canvas.cropMode ? "transparent" : "#38F16666"
+            border.color: canvas.cropMode ? "white" : "#FFA198"
             border.width: 1.5
             radius: 2
 
@@ -348,7 +378,17 @@ Item {
         onReleased: mouse => {
             if (canvas.gesture === "box") {
                 const end = canvas.normalizedPoint(mouse.x, mouse.y)
-                canvas.editor.addBox(canvas.firstPoint.x, canvas.firstPoint.y, end.x, end.y)
+                if (canvas.cropMode) {
+                    const x1 = Math.round(canvas.firstPoint.x * canvas.document.imageWidth)
+                    const x2 = Math.round(end.x * canvas.document.imageWidth)
+                    const y1 = Math.round(canvas.firstPoint.y * canvas.document.imageHeight)
+                    const y2 = Math.round(end.y * canvas.document.imageHeight)
+                    if (x1 !== x2 && y1 !== y2)
+                        canvas.selection = Qt.rect(Math.min(x1, x2), Math.min(y1, y2),
+                                                   Math.abs(x2 - x1), Math.abs(y2 - y1))
+                } else {
+                    canvas.editor.addBox(canvas.firstPoint.x, canvas.firstPoint.y, end.x, end.y)
+                }
             }
             canvas.gesture = ""
         }
